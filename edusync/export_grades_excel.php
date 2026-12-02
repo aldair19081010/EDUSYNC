@@ -100,6 +100,45 @@ if (!$school_id || !$login_type) {
 }
 
 // FunciÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â³n de normalizaciÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â³n para el nivel
+
+/**
+ * Ordena nombres conforme al alfabeto español, incluida la Ñ.
+ * Usa Intl cuando está disponible y un respaldo UTF-8 en caso contrario.
+ */
+function grades_export_compare_names($left, $right) {
+    static $collator = null;
+    static $collatorChecked = false;
+
+    if (!$collatorChecked) {
+        $collatorChecked = true;
+        if (class_exists('Collator')) {
+            $collator = new Collator('es_PE');
+            if ($collator) $collator->setStrength(Collator::PRIMARY);
+        }
+    }
+
+    if ($collator) {
+        $result = $collator->compare((string)$left, (string)$right);
+        if ($result !== false) return $result;
+    }
+
+    $key = static function ($value) {
+        $value = function_exists('mb_strtolower')
+            ? mb_strtolower(trim((string)$value), 'UTF-8')
+            : strtolower(trim((string)$value));
+        return strtr($value, [
+            'á'=>'a','à'=>'a','ä'=>'a','â'=>'a',
+            'é'=>'e','è'=>'e','ë'=>'e','ê'=>'e',
+            'í'=>'i','ì'=>'i','ï'=>'i','î'=>'i',
+            'ó'=>'o','ò'=>'o','ö'=>'o','ô'=>'o',
+            'ú'=>'u','ù'=>'u','ü'=>'u','û'=>'u',
+            'ñ'=>'n{','ç'=>'c'
+        ]);
+    };
+
+    return strcmp($key($left), $key($right));
+}
+
 function normalize_level_for_key($level_name) {
     if (empty($level_name)) return '';
     return strtolower(str_replace(' ', '', trim($level_name)));
@@ -240,7 +279,8 @@ if (!empty($selected_level) && !empty($selected_grado) && !empty($selected_secci
             WHERE LOWER(REPLACE(TRIM(ac.level), ' ', '')) = ?
               AND tc.academic_year_id = ?
               AND tc.grado = ?
-              AND tc.seccion = ?";
+              AND tc.seccion = ?
+              AND s.status = 'Activo'";
     // Aplicar la verificación adicional solo a años cerrados o anteriores.
     $academicYearForExport = (int)$selected_academic_year;
     $activeStmt = $conn->prepare('SELECT is_active FROM academic_year WHERE id=? AND school_id=? LIMIT 1');
@@ -263,6 +303,12 @@ if (!empty($selected_level) && !empty($selected_grado) && !empty($selected_secci
         $students[] = $row;
     }
     $stmt->close();
+
+    // El orden SQL depende de la colación de la base de datos; ordenar aquí
+    // con reglas españolas para que la Ñ quede entre N y O.
+    usort($students, static function ($a, $b) {
+        return grades_export_compare_names($a['name'], $b['name']);
+    });
 }
 
 // Obtener evaluaciones para el curso y bimestre seleccionados
