@@ -5,6 +5,43 @@ function grbd_norm($value) {
     return preg_replace('/[°º\s]+/u', '', $value) ?: $value;
 }
 
+
+/**
+ * Compara nombres según el alfabeto español. Collator respeta la Ñ;
+ * el respaldo conserva su posición entre N y O si Intl no está instalado.
+ */
+function grbd_compare_names($left, $right) {
+    static $collator = null;
+    static $collatorChecked = false;
+
+    if (!$collatorChecked) {
+        $collatorChecked = true;
+        if (class_exists('Collator')) {
+            $collator = new Collator('es_PE');
+            if ($collator) $collator->setStrength(Collator::PRIMARY);
+        }
+    }
+
+    if ($collator) {
+        $result = $collator->compare((string)$left, (string)$right);
+        if ($result !== false) return $result;
+    }
+
+    $key = static function ($value) {
+        $value = mb_strtolower(trim((string)$value), 'UTF-8');
+        return strtr($value, [
+            'á'=>'a','à'=>'a','ä'=>'a','â'=>'a',
+            'é'=>'e','è'=>'e','ë'=>'e','ê'=>'e',
+            'í'=>'i','ì'=>'i','ï'=>'i','î'=>'i',
+            'ó'=>'o','ò'=>'o','ö'=>'o','ô'=>'o',
+            'ú'=>'u','ù'=>'u','ü'=>'u','û'=>'u',
+            'ñ'=>'n{','ç'=>'c'
+        ]);
+    };
+
+    return strcmp($key($left), $key($right));
+}
+
 function grbd_section($value) {
     $value = grbd_norm($value);
     return in_array($value, ['', 'u', 'unica', 'única'], true) ? 'u' : $value;
@@ -156,7 +193,7 @@ function grbd_build(mysqli $conn, array $filters, array $access) {
     $studentStmt = $isCurrentAcademicYear
         ? $conn->prepare("SELECT id,name,id_no,nivel,grado,COALESCE(NULLIF(TRIM(seccion),''),'U') seccion
                            FROM student
-                           WHERE school_id=? AND (status='Activo' OR status='1' OR status IS NULL)
+                           WHERE school_id=? AND status='Activo'
                            ORDER BY name ASC")
         : null;
     if ($studentStmt) {
@@ -188,7 +225,8 @@ function grbd_build(mysqli $conn, array $filters, array $access) {
         INNER JOIN student s ON s.id=eg.student_id AND s.school_id=?
         INNER JOIN teacher_courses tc ON tc.id=e.teacher_course_id AND tc.school_id=s.school_id
         INNER JOIN academic_courses ac ON ac.id=tc.course_id AND ac.school_id=s.school_id
-        WHERE e.teacher_course_id IN ($tcList)";
+        WHERE e.teacher_course_id IN ($tcList)
+          AND s.status='Activo'";
     if (!$isCurrentAcademicYear) {
         require_once __DIR__.'/grades_report_historical_classroom.php';
         $historySql .= grhc_sql($conn, 's', 'tc', 'ac', $schoolId, $yearId,
@@ -208,7 +246,7 @@ function grbd_build(mysqli $conn, array $filters, array $access) {
         }
         $historyStmt->close();
     }
-    uasort($students, function ($a, $b) { return strcasecmp($a['name'], $b['name']); });
+    uasort($students, static function ($a, $b) { return grbd_compare_names($a['name'], $b['name']); });
     $statusClause = '';
     $statusCheck = $conn->query("SHOW COLUMNS FROM evaluations LIKE 'status'");
     if ($statusCheck && $statusCheck->num_rows > 0) {
