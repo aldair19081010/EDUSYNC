@@ -82,7 +82,8 @@ $conceptSnapshotsReady = paymentTable($conn, 'payment_concept_snapshots');
 $receiptBalanceSnapshotsReady = $conceptSnapshotsReady && paymentColumn($conn, 'payment_concept_snapshots', 'balance_after');
 $cashReportReady = paymentColumn($conn, 'cash_sessions', 'operation_count');
 $correctionsReady = paymentColumn($conn, 'payment_operations', 'corrected_from_id');
-if (in_array($action, ['save', 'cancel', 'open_cash', 'close_cash', 'create_receipt_share'], true)) {
+$recipientReady = paymentColumn($conn, 'payment_operations', 'recipient_name');
+if (in_array($action, ['save', 'cancel', 'open_cash', 'close_cash', 'create_receipt_share', 'update_recipient'], true)) {
     $postedToken = (string)($_POST['csrf_token'] ?? '');
     $sessionToken = (string)($_SESSION['csrf_token'] ?? '');
     if (!$postedToken || !$sessionToken || !hash_equals($sessionToken, $postedToken)) paymentOut(['status' => 0, 'message' => 'La sesión de seguridad venció. Recargue la página.'], 403);
@@ -114,7 +115,69 @@ if ($action === 'bootstrap') {
     $cash = $stmt->get_result()->fetch_assoc();
     $stmt->close();
     $cashSummary = $cash ? cashSummary($conn, (int)$cash['id'], $schoolId) : null;
-    paymentOut(['status' => 1, 'methods' => $methods, 'cash_session' => $cash ?: null, 'cash_summary' => $cashSummary, 'discounts_enabled' => $discountReady, 'discount_snapshots_enabled' => $discountSnapshotsReady, 'cash_report_enabled' => $cashReportReady, 'corrections_enabled' => $correctionsReady]);
+    paymentOut(['status' => 1, 'methods' => $methods, 'cash_session' => $cash ?: null, 'cash_summary' => $cashSummary, 'discounts_enabled' => $discountReady, 'discount_snapshots_enabled' => $discountSnapshotsReady, 'cash_report_enabled' => $cashReportReady, 'corrections_enabled' => $correctionsReady, 'recipient_enabled' => $recipientReady]);
+}
+
+if ($action === 'update_recipient') {
+    if (!$recipientReady) paymentOut(['status' => 0, 'migration_required' => true, 'message' => 'Ejecute sql/payment_recipient_upgrade.sql.'], 409);
+    $ids = array_values(array_unique(array_filter(array_map('intval', preg_split('/[,\\s]+/', (string)($_POST['operation_ids'] ?? ''))))));
+    $recipientType = trim((string)($_POST['recipient_type'] ?? ''));
+    if (!$ids || count($ids) > 100) paymentOut(['status' => 0, 'message' => 'Seleccione entre 1 y 100 recibos.']);
+    if (!in_array($recipientType, ['tutor1', 'tutor2', 'student', 'custom'], true)) paymentOut(['status' => 0, 'message' => 'Seleccione un receptor válido.']);
+    $customName = trim((string)($_POST['recipient_name'] ?? ''));
+    $customDocument = trim((string)($_POST['recipient_document'] ?? ''));
+    $customAddress = trim((string)($_POST['recipient_address'] ?? ''));
+    if ($recipientType === 'custom' && $customName === '') paymentOut(['status' => 0, 'message' => 'Ingrese el nombre del receptor.']);
+    $idList = implode(',', $ids);
+    $conn->begin_transaction();
+    try {
+        $stmt = $conn->prepare("SELECT id,student_id FROM payment_operations WHERE school_id=? AND id IN ($idList) FOR UPDATE");
+        $stmt->bind_param('i', $schoolId);
+        $stmt->execute();
+        $rows = $stmt->get_result();
+        $operations = [];
+        $studentId = 0;
+        while ($row = $rows->fetch_assoc()) {
+            if ($studentId && $studentId !== (int)$row['student_id']) throw new Exception('Solo puede cambiar recibos de un mismo estudiante por operación.');
+            $studentId = (int)$row['student_id'];
+            $operations[] = (int)$row['id'];
+        }
+        $stmt->close();
+        if (count($operations) !== count($ids) || !$studentId) throw new Exception('Uno o más recibos no pertenecen a esta institución.');
+        $studentStmt = $conn->prepare("SELECT name,id_no,tutor1_nombre,tutor1_apellido,tutor1_dni,tutor1_direccion,tutor2_nombre,tutor2_apellido,tutor2_dni,tutor2_direccion FROM student WHERE id=? AND school_id=? LIMIT 1");
+        $studentStmt->bind_param('ii', $studentId, $schoolId);
+        $studentStmt->execute();
+        $student = $studentStmt->get_result()->fetch_assoc();
+        $studentStmt->close();
+        if (!$student) throw new Exception('No se encontró al estudiante de los recibos.');
+        if ($recipientType === 'tutor1' || $recipientType === 'tutor2') {
+            $prefix = $recipientType;
+            $recipientName = trim((string)($student[$prefix . '_nombre'] ?? '') . ' ' . (string)($student[$prefix . '_apellido'] ?? ''));
+            $recipientDocument = trim((string)($student[$prefix . '_dni'] ?? ''));
+            $recipientAddress = trim((string)($student[$prefix . '_direccion'] ?? ''));
+            if ($recipientName === '') throw new Exception('El estudiante no tiene registrado ese tutor.');
+        } elseif ($recipientType === 'student') {
+            $recipientName = trim((string)$student['name']);
+            $recipientDocument = trim((string)$student['id_no']);
+            $recipientAddress = '';
+        } else {
+            $recipientName = $customName;
+            $recipientDocument = $customDocument;
+            $recipientAddress = $customAddress;
+        }
+        $update = $conn->prepare('UPDATE payment_operations SET recipient_name=?,recipient_document=?,recipient_address=?,recipient_type=?,recipient_updated_at=NOW(),recipient_updated_by=? WHERE id=? AND school_id=?');
+        foreach ($operations as $operationId) {
+            $update->bind_param('ssssiii', $recipientName, $recipientDocument, $recipientAddress, $recipientType, $userId, $operationId, $schoolId);
+            if (!$update->execute()) throw new Exception($update->error);
+        }
+        $update->close();
+        $conn->commit();
+        foreach ($operations as $operationId) paymentAudit($conn, $schoolId, $operationId, 0, 'payment_recipient_updated', ['recipient_type' => $recipientType, 'recipient_name' => $recipientName, 'recipient_document' => $recipientDocument, 'bulk_count' => count($operations)]);
+        paymentOut(['status' => 1, 'message' => 'Receptor actualizado en ' . count($operations) . ' recibo(s).', 'updated' => count($operations)]);
+    } catch (Throwable $error) {
+        $conn->rollback();
+        paymentOut(['status' => 0, 'message' => $error->getMessage()]);
+    }
 }
 
 if ($action === 'save') {
@@ -137,11 +200,12 @@ if ($action === 'save') {
     foreach ($concepts as $concept) $conceptTotal += round((float)($concept['amount'] ?? 0), 2);
     foreach ($methods as $method) $methodTotal += round((float)($method['amount'] ?? 0), 2);
     if ($conceptTotal <= 0 || abs($conceptTotal - $methodTotal) > .009) paymentOut(['status' => 0, 'message' => 'La distribución por conceptos y medios de pago debe coincidir.']);
-    $studentStmt = $conn->prepare('SELECT id FROM student WHERE id=? AND school_id=? LIMIT 1');
+    $studentStmt = $conn->prepare('SELECT id,name,id_no,tutor1_nombre,tutor1_apellido,tutor1_dni,tutor1_direccion,tutor2_nombre,tutor2_apellido,tutor2_dni,tutor2_direccion FROM student WHERE id=? AND school_id=? LIMIT 1');
     $studentStmt->bind_param('ii', $studentId, $schoolId);
     $studentStmt->execute();
-    if (!$studentStmt->get_result()->fetch_assoc()) { $studentStmt->close(); paymentOut(['status' => 0, 'message' => 'El estudiante no pertenece a la institución.']); }
+    $studentData = $studentStmt->get_result()->fetch_assoc();
     $studentStmt->close();
+    if (!$studentData) paymentOut(['status' => 0, 'message' => 'El estudiante no pertenece a la institución.']);
 
     $conn->begin_transaction();
     try {
@@ -247,6 +311,27 @@ if ($action === 'save') {
         $operationStmt->bind_param('iisisdssii', $schoolId, $studentId, $series, $number, $receipt, $conceptTotal, $paymentDate, $remarks, $cashId, $userId);
         if (!$operationStmt->execute()) throw new Exception($operationStmt->error);
         $operationId = $operationStmt->insert_id; $operationStmt->close();
+        if ($recipientReady) {
+            $recipientType = 'student';
+            $recipientName = trim((string)$studentData['name']);
+            $recipientDocument = trim((string)$studentData['id_no']);
+            $recipientAddress = '';
+            $tutor1Name = trim((string)$studentData['tutor1_nombre'] . ' ' . (string)$studentData['tutor1_apellido']);
+            $tutor2Name = trim((string)$studentData['tutor2_nombre'] . ' ' . (string)$studentData['tutor2_apellido']);
+            if ($tutor1Name !== '') {
+                $recipientType = 'tutor1'; $recipientName = $tutor1Name;
+                $recipientDocument = trim((string)$studentData['tutor1_dni']);
+                $recipientAddress = trim((string)$studentData['tutor1_direccion']);
+            } elseif ($tutor2Name !== '') {
+                $recipientType = 'tutor2'; $recipientName = $tutor2Name;
+                $recipientDocument = trim((string)$studentData['tutor2_dni']);
+                $recipientAddress = trim((string)$studentData['tutor2_direccion']);
+            }
+            $recipientStmt = $conn->prepare('UPDATE payment_operations SET recipient_name=?,recipient_document=?,recipient_address=?,recipient_type=? WHERE id=? AND school_id=?');
+            $recipientStmt->bind_param('ssssii', $recipientName, $recipientDocument, $recipientAddress, $recipientType, $operationId, $schoolId);
+            if (!$recipientStmt->execute()) throw new Exception($recipientStmt->error);
+            $recipientStmt->close();
+        }
 
         $paymentStmt = $conn->prepare("INSERT INTO payments(operation_id,ef_id,receipt_no,amount,remarks,date_created,payment_method_id,payment_status,created_by) VALUES(?,?,?,?,?,?,?,'Confirmado',?)");
         $firstMethod = (int)($methods[0]['method_id'] ?? 0);
