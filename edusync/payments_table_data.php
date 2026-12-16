@@ -125,7 +125,7 @@ try {
         $actions .= '</div>';
 
         $rows[] = [
-            '<input class="payment-check" type="checkbox" value="' . $operationId . '">',
+            '<input class="payment-check" type="checkbox" value="' . $operationId . '" data-student="' . (int)$payment['student_id'] . '">',
             date('d/m/Y H:i', strtotime(edusync_payment_datetime_for_display($payment['payment_date'], $payment['created_at'] ?? null))),
             htmlspecialchars($payment['id_no']),
             '<strong>' . htmlspecialchars($payment['receipt_full']) . '</strong>',

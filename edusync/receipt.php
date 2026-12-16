@@ -55,6 +55,8 @@ if ($operationId > 0 && $hasOperations) {
         ? ", (SELECT receipt_full FROM payment_operations original WHERE original.id=po.corrected_from_id) corrected_from_receipt, (SELECT receipt_full FROM payment_operations replacement WHERE replacement.id=po.corrected_by_id) corrected_by_receipt"
         : ", NULL corrected_from_receipt, NULL corrected_by_receipt, NULL correction_reason";
     $stmt = $conn->prepare("SELECT po.*,s.name student_name,s.id_no,s.nivel,s.grado,s.seccion,
+        s.tutor1_nombre,s.tutor1_apellido,s.tutor1_dni,s.tutor1_direccion,
+        s.tutor2_nombre,s.tutor2_apellido,s.tutor2_dni,s.tutor2_direccion,
         COALESCE(u.name,'Sistema') cashier_name,COALESCE(cu.name,'') cancelled_by_name,
         cs.opened_at cash_opened_at $correctionSelect
         FROM payment_operations po
@@ -154,6 +156,8 @@ if (!$operation) {
         ef.total_fee,ef.discounted_amount,ef.billing_period,ef.due_date,
         NULL original_amount_snapshot,NULL effective_amount_snapshot,NULL paid_before,NULL amount_applied,NULL balance_after,
         s.id student_id,s.name student_name,s.id_no,s.nivel,s.grado,s.seccion,
+        s.tutor1_nombre,s.tutor1_apellido,s.tutor1_dni,s.tutor1_direccion,
+        s.tutor2_nombre,s.tutor2_apellido,s.tutor2_dni,s.tutor2_direccion,
         c.course,c.level,ay.year,pm.name method_name,
         (SELECT COALESCE(SUM(px.amount),0) FROM payments px WHERE px.ef_id=ef.id AND (px.payment_status='Confirmado' OR px.payment_status IS NULL)) confirmed_paid
         FROM payments p
@@ -185,6 +189,15 @@ if (!$operation) {
             'remarks' => $first['remarks'] ?? '',
             'student_name' => $first['student_name'],
             'id_no' => $first['id_no'],
+            'tutor1_nombre' => $first['tutor1_nombre'] ?? '',
+            'tutor1_apellido' => $first['tutor1_apellido'] ?? '',
+            'tutor1_dni' => $first['tutor1_dni'] ?? '',
+            'tutor1_direccion' => $first['tutor1_direccion'] ?? '',
+            'tutor2_nombre' => $first['tutor2_nombre'] ?? '',
+            'tutor2_apellido' => $first['tutor2_apellido'] ?? '',
+            'tutor2_dni' => $first['tutor2_dni'] ?? '',
+            'tutor2_direccion' => $first['tutor2_direccion'] ?? '',
+            'recipient_name' => null, 'recipient_document' => null, 'recipient_address' => null, 'recipient_type' => null,
             'nivel' => $first['nivel'],
             'grado' => $first['grado'],
             'seccion' => $first['seccion'],
@@ -209,6 +222,29 @@ if (!$isPublicReceipt && !empty($_SESSION['student_logged_in']) && (int)($operat
 if (!$operation || !$concepts) {
     echo '<div class="alert alert-warning">No se encontró el recibo solicitado.</div>';
     return;
+}
+
+// Los recibos antiguos sin snapshot muestran el tutor actual; si no existe,
+// se conserva al estudiante como receptor. Los recibos nuevos usan su snapshot.
+if (trim((string)($operation['recipient_name'] ?? '')) === '') {
+    $tutor1 = trim((string)($operation['tutor1_nombre'] ?? '') . ' ' . (string)($operation['tutor1_apellido'] ?? ''));
+    $tutor2 = trim((string)($operation['tutor2_nombre'] ?? '') . ' ' . (string)($operation['tutor2_apellido'] ?? ''));
+    if ($tutor1 !== '') {
+        $operation['recipient_name'] = $tutor1;
+        $operation['recipient_document'] = $operation['tutor1_dni'] ?? '';
+        $operation['recipient_address'] = $operation['tutor1_direccion'] ?? '';
+        $operation['recipient_type'] = 'tutor1';
+    } elseif ($tutor2 !== '') {
+        $operation['recipient_name'] = $tutor2;
+        $operation['recipient_document'] = $operation['tutor2_dni'] ?? '';
+        $operation['recipient_address'] = $operation['tutor2_direccion'] ?? '';
+        $operation['recipient_type'] = 'tutor2';
+    } else {
+        $operation['recipient_name'] = $operation['student_name'];
+        $operation['recipient_document'] = $operation['id_no'];
+        $operation['recipient_address'] = '';
+        $operation['recipient_type'] = 'student';
+    }
 }
 
 // Presentar los conceptos en orden cronológico, independientemente del orden
@@ -324,7 +360,8 @@ function receiptDate(string $value, bool $time = true, $createdAt = null): strin
     </div>
 
     <div class="receipt-meta">
-        <div class="receipt-meta-item"><span>Estudiante</span><strong><?php echo htmlspecialchars($operation['student_name']); ?></strong></div>
+        <div class="receipt-meta-item"><span>Beneficiario (estudiante)</span><strong><?php echo htmlspecialchars($operation['student_name']); ?></strong></div>
+        <div class="receipt-meta-item"><span>Receptor del pago</span><strong><?php echo htmlspecialchars($operation['recipient_name']); ?></strong><div class="small text-muted"><?php echo !empty($operation['recipient_document']) ? 'DNI: ' . htmlspecialchars($operation['recipient_document']) : 'Documento no registrado'; ?><?php echo !empty($operation['recipient_address']) ? ' · ' . htmlspecialchars($operation['recipient_address']) : ''; ?></div></div>
         <div class="receipt-meta-item"><span>DNI</span><strong><?php echo htmlspecialchars($operation['id_no']); ?></strong></div>
         <div class="receipt-meta-item"><span>Nivel, grado y sección</span><strong><?php echo htmlspecialchars(trim($operation['nivel'] . ' · ' . $operation['grado'] . ' ' . ($operation['seccion'] ?? ''))); ?></strong></div>
         <div class="receipt-meta-item"><span>Fecha y hora</span><strong><?php echo receiptDate($operation['payment_date'], true, $operation['created_at'] ?? null); ?></strong></div>
